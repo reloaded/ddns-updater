@@ -19,6 +19,15 @@ import (
 	"github.com/qdm12/ddns-updater/pkg/publicip/ipversion"
 )
 
+// NameSilo serves the same calls under two base paths. apiPathBatch is the one
+// it wants automated clients to use; it may suspend accounts which make
+// automated calls to apiPathStandard.
+// See https://www.namesilo.com/support/v2/articles/account-options/api-automated-batch
+const (
+	apiPathBatch    = "/apibatch"
+	apiPathStandard = "/api"
+)
+
 type Provider struct {
 	domain     string
 	owner      string
@@ -27,6 +36,7 @@ type Provider struct {
 	key        string
 	ttl        *uint32
 	cleanup    bool
+	apiPath    string
 }
 
 type apiResponse struct {
@@ -52,6 +62,8 @@ func New(data json.RawMessage, domain, owner string,
 		// Cleanup, when true, makes the updater proactively prune stale
 		// A/AAAA records for this host. See StaleRecordCleanup.
 		Cleanup bool `json:"cleanup,omitempty"`
+		// APIPath is the base path of the API calls, apiPathBatch if absent.
+		APIPath *string `json:"api_path,omitempty"`
 	}
 	err = json.Unmarshal(data, &providerSpecificSettings)
 	if err != nil {
@@ -59,6 +71,15 @@ func New(data json.RawMessage, domain, owner string,
 	}
 
 	err = validateSettings(domain, providerSpecificSettings.Key, providerSpecificSettings.TTL)
+	if err != nil {
+		return nil, fmt.Errorf("validating provider specific settings: %w", err)
+	}
+
+	apiPath := apiPathBatch
+	if providerSpecificSettings.APIPath != nil {
+		apiPath = *providerSpecificSettings.APIPath
+	}
+	err = validateAPIPath(apiPath)
 	if err != nil {
 		return nil, fmt.Errorf("validating provider specific settings: %w", err)
 	}
@@ -71,6 +92,7 @@ func New(data json.RawMessage, domain, owner string,
 		key:        providerSpecificSettings.Key,
 		ttl:        providerSpecificSettings.TTL,
 		cleanup:    providerSpecificSettings.Cleanup,
+		apiPath:    apiPath,
 	}, nil
 }
 
@@ -112,6 +134,18 @@ func validateSettings(domain, key string, ttl *uint32) (err error) {
 		return fmt.Errorf("%w: %d must be at most %d", errors.ErrTTLTooHigh, *ttl, maxTTL)
 	}
 	return nil
+}
+
+// validateAPIPath refuses anything but the two known base paths, because the API
+// key is in the URL of every call and must not be sent anywhere else.
+func validateAPIPath(apiPath string) (err error) {
+	switch apiPath {
+	case apiPathBatch, apiPathStandard:
+		return nil
+	default:
+		return fmt.Errorf("%w: %q must be %q or %q",
+			errors.ErrAPIPathNotValid, apiPath, apiPathBatch, apiPathStandard)
+	}
 }
 
 func (p *Provider) String() string {
@@ -250,7 +284,7 @@ func (p *Provider) getRecords(ctx context.Context, client *http.Client, recordTy
 	records []matchedRecord, err error,
 ) {
 	queryParams := url.Values{}
-	requestURL := p.createRequestURL("/api/dnsListRecords", queryParams)
+	requestURL := p.createRequestURL("dnsListRecords", queryParams)
 
 	response, err := p.sendAPIRequest(ctx, client, requestURL)
 	if err != nil {
@@ -273,11 +307,11 @@ func (p *Provider) createRecord(
 	recordType string,
 	ip netip.Addr,
 ) error {
-	const path = "/api/dnsAddRecord"
+	const operation = "dnsAddRecord"
 	queryParams := p.buildRecordParams(ip)
 	queryParams.Set("rrtype", recordType)
 
-	url := p.createRequestURL(path, queryParams)
+	url := p.createRequestURL(operation, queryParams)
 
 	_, err := p.sendAPIRequest(ctx, client, url)
 	return err
@@ -290,11 +324,11 @@ func (p *Provider) updateRecord(
 	recordID string,
 	ip netip.Addr,
 ) error {
-	const path = "/api/dnsUpdateRecord"
+	const operation = "dnsUpdateRecord"
 	queryParams := p.buildRecordParams(ip)
 	queryParams.Set("rrid", recordID)
 
-	url := p.createRequestURL(path, queryParams)
+	url := p.createRequestURL(operation, queryParams)
 
 	_, err := p.sendAPIRequest(ctx, client, url)
 	return err
@@ -306,11 +340,11 @@ func (p *Provider) deleteRecord(
 	client *http.Client,
 	recordID string,
 ) error {
-	const path = "/api/dnsDeleteRecord"
+	const operation = "dnsDeleteRecord"
 	queryParams := url.Values{}
 	queryParams.Set("rrid", recordID)
 
-	url := p.createRequestURL(path, queryParams)
+	url := p.createRequestURL(operation, queryParams)
 
 	_, err := p.sendAPIRequest(ctx, client, url)
 	return err
@@ -334,11 +368,11 @@ func (p *Provider) buildRecordParams(ip netip.Addr) url.Values {
 	return queryParams
 }
 
-func (p *Provider) createRequestURL(path string, queryParams url.Values) string {
+func (p *Provider) createRequestURL(operation string, queryParams url.Values) string {
 	baseURL := url.URL{
 		Scheme: "https",
 		Host:   "www.namesilo.com",
-		Path:   path,
+		Path:   p.apiPath + "/" + operation,
 	}
 	queryParams.Set("version", "1")
 	queryParams.Set("type", "json")

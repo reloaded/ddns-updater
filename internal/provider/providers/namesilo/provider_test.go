@@ -3,14 +3,17 @@ package namesilo
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"path"
 	"sort"
 	"sync"
 	"testing"
 
+	"github.com/qdm12/ddns-updater/internal/provider/errors"
 	"github.com/qdm12/ddns-updater/pkg/publicip/ipversion"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -44,6 +47,39 @@ func Test_New_cleanup_flag(t *testing.T) {
 				ipversion.IP4, netip.Prefix{})
 			require.NoError(t, err)
 			assert.Equal(t, tc.cleanup, provider.StaleRecordCleanup())
+		})
+	}
+}
+
+func Test_New_api_path_not_valid(t *testing.T) {
+	t.Parallel()
+
+	// The API key is in the URL of every call, so anything but the two known
+	// paths must be refused before a request can be built from it.
+	testCases := map[string]string{
+		"empty":            "",
+		"no_leading_slash": "apibatch",
+		"trailing_slash":   "/apibatch/",
+		"uppercase":        "/APIBATCH",
+		"surrounding_text": " /apibatch",
+		"longer_path":      "/api/../other",
+		"unknown_path":     "/other",
+		"other_host":       "//example.com/api",
+		"full_url":         "https://example.com/api",
+		"with_query":       "/api?x=",
+	}
+
+	for name, apiPath := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			data, err := json.Marshal(map[string]string{"key": "test-key", "api_path": apiPath})
+			require.NoError(t, err)
+
+			provider, err := New(data, "example.com", "vpn", ipversion.IP4, netip.Prefix{})
+
+			assert.Nil(t, provider)
+			require.ErrorIs(t, err, errors.ErrAPIPathNotValid)
+			assert.NotContains(t, err.Error(), "test-key")
 		})
 	}
 }
@@ -142,6 +178,12 @@ func (s *stubServer) callCount(path string) int {
 	return s.calls[path]
 }
 
+func (s *stubServer) allCalls() map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.calls)
+}
+
 func (s *stubServer) currentRecords() []resourceRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -157,10 +199,10 @@ func (s *stubServer) handle(w http.ResponseWriter, r *http.Request) {
 	s.calls[r.URL.Path]++
 	q := r.URL.Query()
 
-	switch r.URL.Path {
-	case "/api/dnsListRecords":
+	switch path.Base(r.URL.Path) {
+	case "dnsListRecords":
 		writeJSON(s.t, w, reply{Code: "300", Detail: "success", Records: s.records})
-	case "/api/dnsAddRecord":
+	case "dnsAddRecord":
 		// NameSilo stores and later returns the relative host (the rrhost
 		// value, i.e. just the owner label), not the FQDN.
 		s.records = append(s.records, resourceRecord{
@@ -170,7 +212,7 @@ func (s *stubServer) handle(w http.ResponseWriter, r *http.Request) {
 			Value: q.Get("rrvalue"),
 		})
 		writeJSON(s.t, w, reply{Code: "300", Detail: "success"})
-	case "/api/dnsUpdateRecord":
+	case "dnsUpdateRecord":
 		rrid := q.Get("rrid")
 		for i := range s.records {
 			if s.records[i].ID == rrid {
@@ -179,7 +221,7 @@ func (s *stubServer) handle(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSON(s.t, w, reply{Code: "300", Detail: "success"})
-	case "/api/dnsDeleteRecord":
+	case "dnsDeleteRecord":
 		rrid := q.Get("rrid")
 		kept := s.records[:0]
 		for _, rec := range s.records {
@@ -210,8 +252,13 @@ func writeJSON(t *testing.T, w http.ResponseWriter, r reply) {
 // live in the (host, type) reconcile logic, not in the routing.
 func providerForStub(t *testing.T, stub *stubServer) (*Provider, *http.Client) {
 	t.Helper()
+	return providerForStubWithSettings(t, stub, `{"key":"test-key"}`)
+}
 
-	provider, err := New(json.RawMessage(`{"key":"test-key"}`), "example.com", "vpn", ipversion.IP4, netip.Prefix{})
+func providerForStubWithSettings(t *testing.T, stub *stubServer, settings string) (*Provider, *http.Client) {
+	t.Helper()
+
+	provider, err := New(json.RawMessage(settings), "example.com", "vpn", ipversion.IP4, netip.Prefix{})
 	require.NoError(t, err)
 
 	stubURL, err := url.Parse(stub.server.URL)
@@ -239,6 +286,61 @@ func (rt rewriteTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	return rt.inner.RoundTrip(req)
 }
 
+// Test_Update_api_path checks that each of the four API calls goes to the
+// chosen path and to no other, and that the default is /apibatch.
+func Test_Update_api_path(t *testing.T) {
+	t.Parallel()
+
+	testCases := map[string]struct {
+		settings string
+		apiPath  string
+	}{
+		"default": {
+			settings: `{"key":"test-key"}`,
+			apiPath:  "/apibatch",
+		},
+		"apibatch": {
+			settings: `{"key":"test-key","api_path":"/apibatch"}`,
+			apiPath:  "/apibatch",
+		},
+		"api": {
+			settings: `{"key":"test-key","api_path":"/api"}`,
+			apiPath:  "/api",
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			newIP := netip.MustParseAddr("1.1.1.3")
+
+			// No record: list, then add.
+			stub := newStub(t, nil)
+			provider, client := providerForStubWithSettings(t, stub, tc.settings)
+			_, err := provider.Update(context.Background(), client, newIP)
+			require.NoError(t, err)
+			assert.Equal(t, map[string]int{
+				tc.apiPath + "/dnsListRecords": 1,
+				tc.apiPath + "/dnsAddRecord":   1,
+			}, stub.allCalls())
+
+			// Two outdated records: list, delete one, update the other.
+			stub = newStub(t, []resourceRecord{
+				{ID: "a", Type: "A", Host: "vpn", Value: "1.1.1.1"},
+				{ID: "b", Type: "A", Host: "vpn", Value: "1.1.1.2"},
+			})
+			provider, client = providerForStubWithSettings(t, stub, tc.settings)
+			_, err = provider.Update(context.Background(), client, newIP)
+			require.NoError(t, err)
+			assert.Equal(t, map[string]int{
+				tc.apiPath + "/dnsListRecords":  1,
+				tc.apiPath + "/dnsDeleteRecord": 1,
+				tc.apiPath + "/dnsUpdateRecord": 1,
+			}, stub.allCalls())
+		})
+	}
+}
+
 func Test_Update_creates_record_when_missing(t *testing.T) {
 	t.Parallel()
 
@@ -250,9 +352,9 @@ func Test_Update_creates_record_when_missing(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, newIP, got)
 
-	assert.Equal(t, 1, stub.callCount("/api/dnsAddRecord"))
-	assert.Equal(t, 0, stub.callCount("/api/dnsUpdateRecord"))
-	assert.Equal(t, 0, stub.callCount("/api/dnsDeleteRecord"))
+	assert.Equal(t, 1, stub.callCount("/apibatch/dnsAddRecord"))
+	assert.Equal(t, 0, stub.callCount("/apibatch/dnsUpdateRecord"))
+	assert.Equal(t, 0, stub.callCount("/apibatch/dnsDeleteRecord"))
 
 	current := stub.currentRecords()
 	require.Len(t, current, 1)
@@ -273,9 +375,9 @@ func Test_Update_updates_existing_record_on_ip_change(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, newIP, got)
 
-	assert.Equal(t, 1, stub.callCount("/api/dnsUpdateRecord"))
-	assert.Equal(t, 0, stub.callCount("/api/dnsAddRecord"))
-	assert.Equal(t, 0, stub.callCount("/api/dnsDeleteRecord"))
+	assert.Equal(t, 1, stub.callCount("/apibatch/dnsUpdateRecord"))
+	assert.Equal(t, 0, stub.callCount("/apibatch/dnsAddRecord"))
+	assert.Equal(t, 0, stub.callCount("/apibatch/dnsDeleteRecord"))
 
 	current := stub.currentRecords()
 	require.Len(t, current, 1)
@@ -299,9 +401,9 @@ func Test_Update_deletes_duplicates_left_by_old_buggy_versions(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, newIP, got)
 
-	assert.Equal(t, 1, stub.callCount("/api/dnsDeleteRecord"))
-	assert.Equal(t, 0, stub.callCount("/api/dnsAddRecord"))
-	assert.Equal(t, 0, stub.callCount("/api/dnsUpdateRecord"))
+	assert.Equal(t, 1, stub.callCount("/apibatch/dnsDeleteRecord"))
+	assert.Equal(t, 0, stub.callCount("/apibatch/dnsAddRecord"))
+	assert.Equal(t, 0, stub.callCount("/apibatch/dnsUpdateRecord"))
 
 	current := stub.currentRecords()
 	require.Len(t, current, 1)
@@ -322,9 +424,9 @@ func Test_Update_noop_when_record_already_correct(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, newIP, got)
 
-	assert.Equal(t, 0, stub.callCount("/api/dnsUpdateRecord"))
-	assert.Equal(t, 0, stub.callCount("/api/dnsAddRecord"))
-	assert.Equal(t, 0, stub.callCount("/api/dnsDeleteRecord"))
+	assert.Equal(t, 0, stub.callCount("/apibatch/dnsUpdateRecord"))
+	assert.Equal(t, 0, stub.callCount("/apibatch/dnsAddRecord"))
+	assert.Equal(t, 0, stub.callCount("/apibatch/dnsDeleteRecord"))
 }
 
 // Test_Update_matches_fqdn_host_defensively covers the fallback where the API
@@ -343,8 +445,8 @@ func Test_Update_matches_fqdn_host_defensively(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, newIP, got)
 
-	assert.Equal(t, 1, stub.callCount("/api/dnsUpdateRecord"))
-	assert.Equal(t, 0, stub.callCount("/api/dnsAddRecord"),
+	assert.Equal(t, 1, stub.callCount("/apibatch/dnsUpdateRecord"))
+	assert.Equal(t, 0, stub.callCount("/apibatch/dnsAddRecord"),
 		"a host string mismatch must NOT cause a duplicate add")
 }
 
@@ -362,8 +464,8 @@ func Test_Update_deletes_extras_and_updates_when_no_existing_matches_newIP(t *te
 	require.NoError(t, err)
 	assert.Equal(t, newIP, got)
 
-	assert.Equal(t, 1, stub.callCount("/api/dnsDeleteRecord"))
-	assert.Equal(t, 1, stub.callCount("/api/dnsUpdateRecord"))
+	assert.Equal(t, 1, stub.callCount("/apibatch/dnsDeleteRecord"))
+	assert.Equal(t, 1, stub.callCount("/apibatch/dnsUpdateRecord"))
 
 	current := stub.currentRecords()
 	require.Len(t, current, 1)
@@ -383,8 +485,8 @@ func Test_Update_ignores_unrelated_records(t *testing.T) {
 	_, err := provider.Update(context.Background(), client, newIP)
 	require.NoError(t, err)
 
-	assert.Equal(t, 1, stub.callCount("/api/dnsAddRecord"))
-	assert.Equal(t, 0, stub.callCount("/api/dnsDeleteRecord"))
+	assert.Equal(t, 1, stub.callCount("/apibatch/dnsAddRecord"))
+	assert.Equal(t, 0, stub.callCount("/apibatch/dnsDeleteRecord"))
 
 	hosts := []string{}
 	for _, r := range stub.currentRecords() {

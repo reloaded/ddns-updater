@@ -7,6 +7,7 @@ var (
 	ErrAccessKeyNotSet        = errors.New("access key is not set")
 	ErrAccessKeySecretNotSet  = errors.New("key secret is not set")
 	ErrAPIKeyNotSet           = errors.New("API key is not set")
+	ErrAPIPathNotValid        = errors.New("API path is not valid")
 	ErrAPISecretNotSet        = errors.New("API secret is not set")
 	ErrAppKeyNotSet           = errors.New("app key is not set")
 	ErrConsumerKeyNotSet      = errors.New("consumer key is not set")

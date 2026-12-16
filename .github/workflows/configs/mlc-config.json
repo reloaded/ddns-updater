@@ -16,6 +16,9 @@
       "pattern": "^https://www.godaddy.com"
     },
     {
+      "pattern": "^https://(developer|dcc).godaddy.com"
+    },
+    {
       "pattern": "^https://www.namecheap.com"
     },
     {
